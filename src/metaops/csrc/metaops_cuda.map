@@ -98,6 +98,7 @@ METAOPS_CUDA_1.0 {
         cuGetError*;
         nccl*;
         nvml*;
+        /* Includes virtual timeline and transport diagnostics. */
         metaops_cuda_*;
     local:
         *;

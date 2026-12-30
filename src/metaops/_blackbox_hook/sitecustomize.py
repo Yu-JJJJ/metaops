@@ -6,6 +6,8 @@ import os
 
 
 def _maybe_enable() -> None:
+    if os.environ.get("METAOPS_NCCL_TRANSPORT") == "async_tcp":
+        return
     if os.environ.get("METAOPS_CUDA_CONTROL_PLANE_CPU", "0") != "1":
         return
     try:
@@ -16,8 +18,8 @@ def _maybe_enable() -> None:
         from metaops.control_plane import install_control_plane_fallback
 
         install_control_plane_fallback()
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError):
+        return
 
 
 _maybe_enable()

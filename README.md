@@ -118,6 +118,12 @@ metaops 根据矩阵乘和卷积的参数、工作区容量及模拟设备自动
 需要运行真实库的主机选核逻辑时，可显式设置 `METAOPS_CUBLASLT_LIBRARY`、`METAOPS_CUBLAS_LIBRARY` 和 `METAOPS_CUDNN_LIBRARY`。
 该可选后端在纯 CPU 节点保留库内工作区初始化和内核启动结构，详见[用法与兼容边界](spec/vendor-host-backend.md)。
 
+在 Linux 纯 CPU 节点模拟流水线并行时，可在启动前设置 `METAOPS_NCCL_TRANSPORT=async_tcp`。
+每个进程运行一个 rank，Stream 和 Event 负责表达跨流依赖，多个通信组复用进程间 TCP 连接。
+设置 `METAOPS_SIM_TRACE_DIR` 可按 rank 记录虚拟时间，再用 `python -m metaops.pp_metrics` 合并 Perfetto 轨迹。
+未启用时保留原有共享内存和星型 TCP 传输选择逻辑。
+详见[异步通信、虚拟拓扑和流水线计时](spec/async-nccl-pp.md)。
+
 ### 3.1 拦截 SGLang / FlashInfer / Triton 并仿真 H20 计算耗时
 
 ```python

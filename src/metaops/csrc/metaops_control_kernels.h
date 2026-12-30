@@ -69,6 +69,18 @@ static int control_sum_long(const ControlSumLong *r) {
 #define SUM_I64(threads, items) "_ZN2at6native13reduce_kernelILi" #threads "ELi" #items \
     "ENS0_8ReduceOpIlNS0_14func_wrapper_tIlZNS0_11sum_functorIlllEclERNS_14TensorIteratorEEUlllE_EEjlLi4ELi4EEEEEvT1_"
 
+static int control_sum_signature(const char *name) {
+    return !strcmp(name, SUM_I64(128, 4)) || !strcmp(name, SUM_I64(256, 2)) ||
+           !strcmp(name, SUM_I64(512, 1));
+}
+static int control_compare_signature(const char *name) {
+    return !strcmp(name, COMPARE_I64(2, 0)) || !strcmp(name, COMPARE_I64(4, 0)) ||
+           !strcmp(name, COMPARE_I64(8, 0)) || !strcmp(name, COMPARE_I64(8, 1));
+}
+static int control_cast_signature(const char *name) {
+    return !strcmp(name, CAST_BOOL_I64);
+}
+
 static int control_args_present(void **args, size_t count) {
     for (size_t i = 0; i < count; ++i)
         if (!args[i]) return 0;
@@ -92,8 +104,7 @@ static int emulate_control_kernel(const char *name, void **args) {
         }
         return 1;
     }
-    if (!strcmp(name, COMPARE_I64(2, 0)) || !strcmp(name, COMPARE_I64(4, 0)) ||
-        !strcmp(name, COMPARE_I64(8, 0)) || !strcmp(name, COMPARE_I64(8, 1))) {
+    if (control_compare_signature(name)) {
         if (!control_args_present(args, 3)) return 0;
         int n = *(const int *)args[0], op;
         int64_t scalar;
@@ -110,7 +121,7 @@ static int emulate_control_kernel(const char *name, void **args) {
         }
         return 1;
     }
-    if (strcmp(name, CAST_BOOL_I64) == 0) {
+    if (control_cast_signature(name)) {
         if (!control_args_present(args, 7)) return 0;
         int n = *(const int *)args[0];
         void **data = (void **)args[2];
@@ -127,8 +138,7 @@ static int emulate_control_kernel(const char *name, void **args) {
         }
         return 1;
     }
-    if (!strcmp(name, SUM_I64(128, 4)) || !strcmp(name, SUM_I64(256, 2)) ||
-        !strcmp(name, SUM_I64(512, 1))) {
+    if (control_sum_signature(name)) {
         if (!args[0]) return 0;
         return control_sum_long((const ControlSumLong *)args[0]);
     }

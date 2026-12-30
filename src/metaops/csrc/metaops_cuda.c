@@ -19,6 +19,8 @@
 
 #define _GNU_SOURCE
 #include "metaops_cuda.h"
+#include "metaops_async_engine.h"
+#include "metaops_tcp_transport.h"
 #include "metaops_api_trace.h"
 
 #include <arpa/inet.h>
@@ -333,6 +335,7 @@ static void init_interposer(void) {
     const char *memory = getenv("METAOPS_CUDA_DEVICE_TOTAL_MEMORY");
     if (memory && *memory) g_hw.total_mem_bytes = strtoull(memory, NULL, 10);
     const char *ngpu = getenv("METAOPS_CUDA_NUM_GPUS");
+    if (metaops_tcp_enabled() && getenv("METAOPS_VISIBLE_GPUS")) ngpu = getenv("METAOPS_VISIBLE_GPUS");
     if (ngpu && atoi(ngpu) > 0) g_num_gpus = atoi(ngpu);
     const char *slim = getenv("METAOPS_CUDA_SMALL_BACK_LIMIT");
     if (slim && atol(slim) >= 0) g_small_limit = (size_t)atol(slim);
@@ -347,7 +350,7 @@ static void init_interposer(void) {
     const char *tr = getenv("METAOPS_CUDA_TRACE");
     if (tr && atoi(tr) != 0) g_trace = 1;
     const char *paced = getenv("METAOPS_CUDA_PACED");
-    if (paced && atoi(paced) != 0) g_paced = 1;
+    if (!metaops_tcp_enabled() && paced && atoi(paced) != 0) g_paced = 1;
     g_last_paced_sim_us = 0.0;
     g_last_paced_wall_us = 0.0;
     g_init_t0_us = now_monotonic_us();
@@ -369,7 +372,16 @@ static inline void ensure_init(void) {
  * Hybrid Virtual VRAM Allocator (Small -> real RAM; Large -> zero-RSS mmap)
  * -------------------------------------------------------------------------- */
 
+enum { UNKNOWN, REAL, FILL, VIRTUAL, CONTROL, TENSOR };
+typedef struct {
+    size_t begin, end;
+    int valid, role;
+    unsigned char byte;
+} Span;
+
 typedef struct VAlloc {
+    Span *spans;
+    size_t used, cap;
     void *ptr;
     size_t size;
     size_t requested; /* Exclude allocator padding from library workspace checks. */
@@ -395,6 +407,8 @@ static inline size_t ptr_hash(const void *p) {
 static void record_alloc_locked(void *ptr, size_t size, size_t requested, int is_large, int is_host, int dev) {
     VAlloc *node = (VAlloc *)malloc(sizeof(VAlloc));
     if (!node) return;
+    node->spans = NULL;
+    node->used = node->cap = 0;
     node->ptr = ptr;
     node->size = size;
     node->requested = requested;
@@ -489,6 +503,7 @@ static void vmem_free(void *ptr) {
     if (found) {
         if (found->is_large) munmap(found->ptr, found->size);
         else free(found->ptr);
+        free(found->spans);
         free(found);
     }
 }
@@ -566,6 +581,7 @@ double metaops_cuda_get_sim_us(void) {
 typedef int cudaError_t;
 typedef void *cudaStream_t;
 typedef struct MetaCudaEvent {
+    MetaOpsEvent async;
     double recorded_us;
     unsigned int flags;
 } MetaCudaEvent;
@@ -607,6 +623,7 @@ static int async_create(void **out, int event, unsigned flags, int priority) {
     pthread_mutex_lock(&g_async_mu);
     r->next = g_async_resources; g_async_resources = r;
     pthread_mutex_unlock(&g_async_mu);
+    if (event && metaops_tcp_enabled()) metaops_event_add(r->handle);
     *out = r->handle;
     return 0;
 }
@@ -618,7 +635,10 @@ static int async_destroy(void *handle, int event) {
     if (r) *p = r->next;
     pthread_mutex_unlock(&g_async_mu);
     if (!r) return 400;
-    free(r->handle); free(r);
+    if (!metaops_tcp_enabled()) free(r->handle);
+    else if (event) metaops_event_drop(handle);
+    else metaops_stream_drop(handle);
+    free(r);
     return 0;
 }
 static int async_validate(void *handle, int event) {
@@ -800,7 +820,13 @@ METAOPS_API(cudaError_t, cudaDeviceGetDefaultMemPool, 2,
 }
 
 METAOPS_API(cudaError_t, cudaDeviceSynchronize, 2,
-    (void), ()) { record_api_call("cudaDeviceSynchronize"); ensure_init(); maybe_pace_to_sim_clock(); return 0; }
+    (void), ()) {
+    record_api_call("cudaDeviceSynchronize");
+    ensure_init();
+    if (metaops_tcp_enabled()) return metaops_device_sync();
+    maybe_pace_to_sim_clock();
+    return 0;
+}
 METAOPS_API(cudaError_t, cudaDriverGetVersion, 2,
     (int *v), (v)) { if (v) *v = METAOPS_CUDA_VERSION; return 0; }
 METAOPS_API(cudaError_t, cudaRuntimeGetVersion, 2,
@@ -831,9 +857,18 @@ METAOPS_API(cudaError_t, cudaMallocAsync, 2,
 }
 
 METAOPS_API(cudaError_t, cudaFree, 2,
-    (void *devPtr), (devPtr)) { record_api_call("cudaFree"); vmem_free(devPtr); return 0; }
+    (void *devPtr), (devPtr)) {
+    record_api_call("cudaFree");
+    if (devPtr && metaops_tcp_enabled() && metaops_device_sync()) return 999;
+    vmem_free(devPtr);
+    return 0;
+}
 METAOPS_API(cudaError_t, cudaFreeAsync, 2,
-    (void *devPtr, cudaStream_t hStream), (devPtr, hStream)) { (void)hStream; vmem_free(devPtr); return 0; }
+    (void *devPtr, cudaStream_t hStream), (devPtr, hStream)) {
+    if (metaops_tcp_enabled()) return metaops_free_async(hStream, devPtr);
+    vmem_free(devPtr);
+    return 0;
+}
 
 METAOPS_API(cudaError_t, cudaHostAlloc, 2,
     (void **pHost, size_t size, unsigned int flags), (pHost, size, flags)) {
@@ -944,9 +979,36 @@ static void smart_memcpy(void *dst, const void *src, size_t count, int kind) {
     memcpy(dst, src, count);
 }
 
+#include "metaops_intervals.h"
+
+static int async_copy(void *dst, const void *src, size_t count, int kind, void *stream) {
+    if (!count) return 0;
+    if (!dst || !src || kind < 0 || kind > 4) return 1;
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *a, *b;
+    int from = alloc_validate_range_locked(src, count, &a);
+    int to = alloc_validate_range_locked(dst, count, &b);
+    int direction = (from == 1 ? 2 : 0) + (to == 1);
+    if (kind == 4) kind = direction;
+    if (!from || !to || kind != direction) {
+        pthread_mutex_unlock(&g_state_mu);
+        return 1;
+    }
+    if (kind == 1) g_stats.h2d_bytes += count;
+    if (kind == 2) g_stats.d2h_bytes += count;
+    if (kind == 3) g_stats.d2d_bytes += count;
+    pthread_mutex_unlock(&g_state_mu);
+    if (kind == 1) return metaops_h2d(stream, dst, src, count);
+    if (kind == 2) return metaops_d2h(stream, dst, src, count);
+    if (kind == 3) return metaops_range(stream, dst, src, count, 0);
+    memmove(dst, src, count);
+    return 0;
+}
+
 METAOPS_API(cudaError_t, cudaMemcpy, 2,
     (void *dst, const void *src, size_t count, int kind), (dst, src, count, kind)) {
     record_api_call("cudaMemcpy");
+    if (metaops_tcp_enabled()) return async_copy(dst, src, count, kind, NULL) ?: metaops_stream_status(NULL, 1);
     smart_memcpy(dst, src, count, kind);
     return 0;
 }
@@ -954,6 +1016,7 @@ METAOPS_API(cudaError_t, cudaMemcpy, 2,
 METAOPS_API(cudaError_t, cudaMemcpyAsync, 2,
     (void *dst, const void *src, size_t count, int kind, cudaStream_t stream), (dst, src, count, kind, stream)) {
     record_api_call("cudaMemcpyAsync");
+    if (metaops_tcp_enabled()) return async_copy(dst, src, count, kind, stream);
     (void)stream;
     smart_memcpy(dst, src, count, kind);
     return 0;
@@ -962,6 +1025,7 @@ METAOPS_API(cudaError_t, cudaMemcpyAsync, 2,
 METAOPS_API(cudaError_t, cudaMemcpyPeerAsync, 2,
     (void *dst, int dstDev, const void *src, int srcDev, size_t count, cudaStream_t stream), (dst, dstDev, src, srcDev, count, stream)) {
     (void)dstDev; (void)srcDev; (void)stream;
+    if (metaops_tcp_enabled()) return async_copy(dst, src, count, 3, stream);
     smart_memcpy(dst, src, count, 3);
     return 0;
 }
@@ -993,18 +1057,21 @@ static cudaError_t cuda_memset_impl(void *devPtr, int value, size_t count) {
 METAOPS_API(cudaError_t, cudaMemset, 2,
     (void *devPtr, int value, size_t count), (devPtr, value, count)) {
     record_api_call("cudaMemset");
+    if (metaops_tcp_enabled())
+        return metaops_range(NULL, devPtr, NULL, count, value & 255) ?: metaops_stream_status(NULL, 1);
     return cuda_memset_impl(devPtr, value, count);
 }
 
 METAOPS_API(cudaError_t, cudaMemsetAsync, 2,
     (void *devPtr, int value, size_t count, cudaStream_t stream), (devPtr, value, count, stream)) {
     record_api_call("cudaMemsetAsync");
+    if (metaops_tcp_enabled()) return metaops_range(stream, devPtr, NULL, count, value & 255);
     (void)stream;
     return cuda_memset_impl(devPtr, value, count);
 }
 
 int metaops_cuda_is_host_accessible(const void *ptr, size_t nbytes) {
-    if (!ptr || nbytes == 0) return 0;
+    if (!ptr || nbytes == 0 || metaops_tcp_enabled()) return 0;
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
     VAlloc *a = find_alloc_containing_locked(ptr);
@@ -1060,6 +1127,17 @@ METAOPS_API(cudaError_t, cudaIpcOpenEventHandle, 2,
     (cudaEvent_t *event, char handle[64]), (event, handle)) { (void)handle; return async_create((void **)event, 1, 2, 0); }
 
 /* Streams, Events, Graphs */
+static int async_status(void *handle, int event, int wait) {
+    if (metaops_tcp_enabled() && metaops_forked()) return 999;
+    if (wait) ensure_init();
+    int rc = async_validate(handle, event);
+    if (rc) return rc;
+    if (metaops_tcp_enabled())
+        return event ? metaops_event_status(handle, wait) : metaops_stream_status(handle, wait);
+    if (wait) maybe_pace_to_sim_clock();
+    return 0;
+}
+
 METAOPS_API(cudaError_t, cudaStreamCreate, 2,
     (cudaStream_t *pStream), (pStream)) { return async_create(pStream, 0, 0, 0); }
 METAOPS_API(cudaError_t, cudaStreamCreateWithFlags, 2,
@@ -1069,12 +1147,22 @@ METAOPS_API(cudaError_t, cudaStreamCreateWithPriority, 2,
 METAOPS_API(cudaError_t, cudaStreamDestroy, 2,
     (cudaStream_t stream), (stream)) { return async_destroy(stream, 0); }
 METAOPS_API(cudaError_t, cudaStreamSynchronize, 2,
-    (cudaStream_t stream), (stream)) { record_api_call("cudaStreamSynchronize"); ensure_init(); int rc = async_validate(stream, 0); if (!rc) maybe_pace_to_sim_clock(); return rc; }
+    (cudaStream_t stream), (stream)) {
+    record_api_call("cudaStreamSynchronize");
+    return async_status(stream, 0, 1);
+}
 METAOPS_API(cudaError_t, cudaStreamQuery, 2,
-    (cudaStream_t stream), (stream)) { return async_validate(stream, 0); }
+    (cudaStream_t stream), (stream)) {
+    return async_status(stream, 0, 0);
+}
 METAOPS_API(cudaError_t, cudaStreamWaitEvent, 2,
-    (cudaStream_t stream, cudaEvent_t event, unsigned int flags), (stream, event, flags)) { record_api_call("cudaStreamWaitEvent"); if (flags) return 1;
-    int rc = async_validate(stream, 0); return rc ? rc : async_validate(event, 1); }
+    (cudaStream_t stream, cudaEvent_t event, unsigned int flags), (stream, event, flags)) {
+    record_api_call("cudaStreamWaitEvent");
+    if (flags) return 1;
+    int rc = async_validate(stream, 0);
+    if (rc) return rc;
+    return metaops_tcp_enabled() ? metaops_wait_event(stream, (void *)event) : async_validate(event, 1);
+}
 METAOPS_API(cudaError_t, cudaStreamAddCallback, 2,
     (cudaStream_t stream, void (*cb)(cudaStream_t, cudaError_t, void *), void *userData, unsigned int flags), (stream, cb, userData, flags)) {
     (void)flags;
@@ -1095,6 +1183,7 @@ METAOPS_API(cudaError_t, cudaEventDestroy, 2,
 METAOPS_API(cudaError_t, cudaEventRecord, 2,
     (cudaEvent_t event, cudaStream_t stream), (event, stream)) {
     record_api_call("cudaEventRecord");
+    if (metaops_tcp_enabled()) return async_validate(stream, 0) ?: metaops_record((void *)event, stream);
     double now = metaops_cuda_get_sim_us();
     pthread_mutex_lock(&g_async_mu);
     int valid = async_find_locked(event, 1) && async_stream_valid_locked(stream);
@@ -1108,9 +1197,13 @@ METAOPS_API(cudaError_t, cudaEventRecordWithFlags, 2,
     return metaops_impl_cudaEventRecord(event, stream);
 }
 METAOPS_API(cudaError_t, cudaEventSynchronize, 2,
-    (cudaEvent_t event), (event)) { ensure_init(); int rc = async_validate(event, 1); if (!rc) maybe_pace_to_sim_clock(); return rc; }
+    (cudaEvent_t event), (event)) {
+    return async_status(event, 1, 1);
+}
 METAOPS_API(cudaError_t, cudaEventQuery, 2,
-    (cudaEvent_t event), (event)) { return async_validate(event, 1); }
+    (cudaEvent_t event), (event)) {
+    return async_status(event, 1, 0);
+}
 METAOPS_API(cudaError_t, cudaEventElapsedTime, 2,
     (float *ms, cudaEvent_t start, cudaEvent_t end), (ms, start, end)) {
     record_api_call("cudaEventElapsedTime");
@@ -1118,6 +1211,10 @@ METAOPS_API(cudaError_t, cudaEventElapsedTime, 2,
     pthread_mutex_lock(&g_async_mu);
     int valid = async_find_locked(start, 1) && async_find_locked(end, 1);
     if (valid && ((start->flags | end->flags) & 2u)) valid = 0;
+    if (metaops_tcp_enabled()) {
+        pthread_mutex_unlock(&g_async_mu);
+        return valid ? metaops_elapsed(ms, (void *)start, (void *)end) : 400;
+    }
     if (valid) {
         double diff_us = end->recorded_us - start->recorded_us;
         *ms = (float)(diff_us > 0.0 ? diff_us / 1000.0 : 0.0);
@@ -1286,6 +1383,7 @@ cudaError_t __cudaPopCallConfiguration(dim3 *gridDim, dim3 *blockDim, size_t *sh
 }
 
 #include "metaops_control_kernels.h"
+#include "metaops_async_kernels.h"
 
 static void record_kernel_launch(double est_us) {
     ensure_init();
@@ -1298,6 +1396,9 @@ static void record_kernel_launch(double est_us) {
 
 static double estimate_kernel_launch_us(const char *kname, dim3 g, dim3 b, size_t sharedMem, void **args) {
     (void)sharedMem;
+    // In async mode only the validated control decoder may inspect argv.
+    // Timing estimates based on a name fragment use grid geometry instead.
+    if (metaops_tcp_enabled()) args = NULL;
     double gx = (double)(g.x ? g.x : 1);
     double gy = (double)(g.y ? g.y : 1);
     double gz = (double)(g.z ? g.z : 1);
@@ -1436,7 +1537,10 @@ METAOPS_API(cudaError_t, cudaLaunchKernel, 2,
     pthread_mutex_lock(&g_state_mu);
     const char *kname_buf = lookup_kernel_name_locked(func);
     pthread_mutex_unlock(&g_state_mu);
-    emulate_control_kernel(kname_buf, args);
+    if (metaops_tcp_enabled()) {
+        int rc = launch_ctrl(kname_buf, gridDim, args, stream);
+        if (rc) return rc;
+    } else emulate_control_kernel(kname_buf, args);
     double est_us = estimate_kernel_launch_us(kname_buf, gridDim, blockDim, sharedMem, args);
     if (g_trace) {
         fprintf(stderr, "[metaops_cuda] cudaLaunchKernel name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
@@ -1444,7 +1548,7 @@ METAOPS_API(cudaError_t, cudaLaunchKernel, 2,
                 gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z, sharedMem, est_us);
     }
     record_kernel_launch(est_us);
-    return 0;
+    return metaops_tcp_enabled() ? metaops_cuda_compute(stream, est_us) : 0;
 }
 
 METAOPS_API(cudaError_t, cudaLaunchKernelExC, 2,
@@ -1463,7 +1567,12 @@ METAOPS_API(cudaError_t, cudaLaunchKernelExC, 2,
     pthread_mutex_lock(&g_state_mu);
     const char *kname_buf = lookup_kernel_name_locked(func);
     pthread_mutex_unlock(&g_state_mu);
-    emulate_control_kernel(kname_buf, args);
+    void *stream = NULL;
+    if (metaops_tcp_enabled() && config) memcpy(&stream, (const char *)config + 32, sizeof(stream));
+    if (metaops_tcp_enabled()) {
+        int rc = launch_ctrl(kname_buf, g, args, stream);
+        if (rc) return rc;
+    } else emulate_control_kernel(kname_buf, args);
     double est_us = estimate_kernel_launch_us(kname_buf, g, b, smem, args);
     if (g_trace) {
         fprintf(stderr, "[metaops_cuda] cudaLaunchKernelExC name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
@@ -1471,7 +1580,7 @@ METAOPS_API(cudaError_t, cudaLaunchKernelExC, 2,
                 g.x, g.y, g.z, b.x, b.y, b.z, smem, est_us);
     }
     record_kernel_launch(est_us);
-    return 0;
+    return metaops_tcp_enabled() ? metaops_cuda_compute(stream, est_us) : 0;
 }
 
 /* CUDA 13 host stubs resolve a kernel handle before issuing a launch. This is
@@ -1641,7 +1750,7 @@ METAOPS_API(CUresult, cuCtxSetCurrent, 1,
 METAOPS_API(CUresult, cuCtxGetDevice, 1,
     (CUdevice *dev), (dev)) { if (!dev) return 1; if (t_context_detached) return 201; *dev = t_current_device; return 0; }
 METAOPS_API(CUresult, cuCtxSynchronize, 1,
-    (void), ()) { return 0; }
+    (void), ()) { return metaops_tcp_enabled() ? metaops_device_sync() : 0; }
 METAOPS_API(CUresult, cuGetErrorString, 1,
     (CUresult error, const char **pStr), (error, pStr)) { if (pStr) *pStr = (error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"); return 0; }
 METAOPS_API(CUresult, cuGetErrorName, 1,
@@ -1654,7 +1763,11 @@ METAOPS_API(CUresult, cuMemAlloc_v2, 1,
     return p ? 0 : 2;
 }
 METAOPS_API(CUresult, cuMemFree_v2, 1,
-    (CUdeviceptr dptr), (dptr)) { vmem_free((void *)(uintptr_t)dptr); return 0; }
+    (CUdeviceptr dptr), (dptr)) {
+    if (metaops_tcp_enabled()) return metaops_impl_cudaFree((void *)(uintptr_t)dptr);
+    vmem_free((void *)(uintptr_t)dptr);
+    return 0;
+}
 METAOPS_API(CUresult, cuMemGetInfo_v2, 1,
     (size_t *free_m, size_t *total_m), (free_m, total_m)) { return metaops_impl_cudaMemGetInfo(free_m, total_m); }
 METAOPS_API(CUresult, cuMemAddressReserve, 1,
@@ -1803,7 +1916,7 @@ METAOPS_API(CUresult, cuLaunchCooperativeKernel, 1,
 }
 METAOPS_API(CUresult, cuLaunchKernelEx, 1,
     (const void *config, void *f, void **params, void **extra), (config, f, params, extra)) {
-    if (g_vendor_driver) {
+    if (g_vendor_driver || metaops_tcp_enabled()) {
         struct VendorLaunchConfig {
             unsigned gx, gy, gz, bx, by, bz, shared;
             void *stream;
@@ -1882,7 +1995,8 @@ static int unsupported_driver_call(void) {
 
 static void *lookup_driver_symbol(const char *sym) {
     if (!sym) return NULL;
-    if (g_vendor_driver) {
+    if (g_vendor_driver || !strncmp(sym, "cuEvent", 7) || !strncmp(sym, "cuStream", 8) ||
+        !strncmp(sym, "cuMemcpy", 8) || !strncmp(sym, "cuMemset", 8)) {
         void *fn = vendor_driver_symbol(sym);
         if (fn) return fn;
     }
@@ -2001,7 +2115,8 @@ typedef struct MetaLtLayout {
     uint64_t rows;
     uint64_t cols;
     int64_t ld;
-    int batch_count;
+    int batch_count, order;
+    int64_t batch_stride;
     int nonstandard;
 } MetaLtLayout;
 
@@ -2025,7 +2140,7 @@ static int cuda_dtype_bytes(int dt, int *is_fp8) {
 
 #include "metaops_workspace.h"
 
-static void record_cublas_gemm(int64_t m, int64_t n, int64_t k, int64_t batch, int dt) {
+static void record_cublas_gemm(void *stream, int64_t m, int64_t n, int64_t k, int64_t batch, int dt) {
     ensure_init();
     record_api_call("cublasLtMatmul");
     int is_fp8 = 0;
@@ -2036,6 +2151,7 @@ static void record_cublas_gemm(int64_t m, int64_t n, int64_t k, int64_t batch, i
     g_stats.sim_gemm_us += us;
     g_stats.sim_total_us += us;
     pthread_mutex_unlock(&g_state_mu);
+    if (metaops_tcp_enabled()) metaops_cuda_compute(stream, us);
 }
 
 /* SetStream resets a handle's user workspace, including when selecting
@@ -2062,6 +2178,29 @@ static int blas_snapshot(void *handle, MetaBlasHandle *out) {
     pthread_mutex_unlock(&g_blas_handles_mu);
     return h ? 0 : 7;
 }
+static void *async_blas_stream(void *handle) {
+    MetaBlasHandle state;
+    return metaops_tcp_enabled() && !blas_snapshot(handle, &state) ? state.stream : NULL;
+}
+/* Mark only output cells. Padding may hold unrelated control values. */
+static int virtual_gemm(void *stream, void *dst, int64_t rows, int64_t cols,
+                        int64_t ld, int64_t stride, int64_t batch, int dtype) {
+    if (!metaops_tcp_enabled() || !dst || rows <= 0 || cols <= 0 || batch <= 0) return 0;
+    size_t width = cuda_dtype_bytes(dtype, NULL);
+    if (ld < rows || stride < 0 || (__int128)(batch - 1) * stride + (__int128)cols * ld > SIZE_MAX / width)
+        return 1;
+    for (int64_t b = 0; b < batch; b++) {
+        char *base = (char *)dst + (size_t)b * stride * width;
+        if (ld == rows) {
+            if (metaops_range(stream, base, NULL, (size_t)rows * cols * width, -1)) return 1;
+        } else {
+            for (int64_t j = 0; j < cols; j++)
+                if (metaops_range(stream, base + (size_t)j * ld * width, NULL, rows * width, -1)) return 1;
+        }
+    }
+    return 0;
+}
+
 static int blas_mode(void *handle, int *mode, int field, int set) {
     if (!mode) return 7;
     pthread_mutex_lock(&g_blas_handles_mu);
@@ -2177,7 +2316,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasGemmEx,
         WorkspaceGemm g = {m, n, k, ta, tb, Atype, computeType, lda, ldb, ldc, ldc};
         init_gemm_workspace(&g, NULL, A, B, C, C, handle.workspace, handle.capacity, handle.stream);
     }
-    record_cublas_gemm(m, n, k, 1, Atype);
+    void *stream = async_blas_stream(h);
+    if (virtual_gemm(stream, C, m, n, ldc, 0, 1, Ctype)) return 13;
+    record_cublas_gemm(stream, m, n, k, 1, Atype);
     return 0;
 }
 
@@ -2190,7 +2331,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasGemmStridedBatchedEx,
     (void)h; (void)ta; (void)tb; (void)alpha; (void)A; (void)lda; (void)strideA;
     (void)B; (void)Btype; (void)ldb; (void)strideB; (void)beta; (void)C; (void)Ctype; (void)ldc; (void)strideC;
     (void)computeType; (void)algo;
-    record_cublas_gemm(m, n, k, batchCount, Atype);
+    void *stream = async_blas_stream(h);
+    if (virtual_gemm(stream, C, m, n, ldc, strideC, batchCount, Ctype)) return 13;
+    record_cublas_gemm(stream, m, n, k, batchCount, Atype);
     return 0;
 }
 
@@ -2199,7 +2342,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasHgemm,
                            const void *al, const void *A, int lda, const void *B, int ldb,
                            const void *be, void *C, int ldc), (h, ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)ldb; (void)be; (void)C; (void)ldc;
-    record_cublas_gemm(m, n, k, 1, 2);
+    void *stream = async_blas_stream(h);
+    if (virtual_gemm(stream, C, m, n, ldc, 0, 1, 2)) return 13;
+    record_cublas_gemm(stream, m, n, k, 1, 2);
     return 0;
 }
 
@@ -2208,7 +2353,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemm_v2,
                               const float *al, const float *A, int lda, const float *B, int ldb,
                               const float *be, float *C, int ldc), (h, ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)ldb; (void)be; (void)C; (void)ldc;
-    record_cublas_gemm(m, n, k, 1, 0);
+    void *stream = async_blas_stream(h);
+    if (virtual_gemm(stream, C, m, n, ldc, 0, 1, 0)) return 13;
+    record_cublas_gemm(stream, m, n, k, 1, 0);
     return 0;
 }
 
@@ -2218,7 +2365,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemmEx,
                              const void *B, int Btype, int ldb,
                              const float *be, void *C, int Ctype, int ldc), (h, ta, tb, m, n, k, al, A, Atype, lda, B, Btype, ldb, be, C, Ctype, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)Btype; (void)ldb; (void)be; (void)C; (void)Ctype; (void)ldc;
-    record_cublas_gemm(m, n, k, 1, Atype);
+    void *stream = async_blas_stream(h);
+    if (virtual_gemm(stream, C, m, n, ldc, 0, 1, Ctype)) return 13;
+    record_cublas_gemm(stream, m, n, k, 1, Atype);
     return 0;
 }
 
@@ -2228,7 +2377,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasSgemmStridedBatched,
                                          const float *B, int ldb, long long sB,
                                          const float *be, float *C, int ldc, long long sC, int batch), (h, ta, tb, m, n, k, al, A, lda, sA, B, ldb, sB, be, C, ldc, sC, batch)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)sA; (void)B; (void)ldb; (void)sB; (void)be; (void)C; (void)ldc; (void)sC;
-    record_cublas_gemm(m, n, k, batch, 0);
+    void *stream = async_blas_stream(h);
+    if (virtual_gemm(stream, C, m, n, ldc, sC, batch, 0)) return 13;
+    record_cublas_gemm(stream, m, n, k, batch, 0);
     return 0;
 }
 
@@ -2237,7 +2388,9 @@ METAOPS_LIBRARY(cublasStatus_t, cublasDgemm_v2,
                               const double *al, const double *A, int lda, const double *B, int ldb,
                               const double *be, double *C, int ldc), (h, ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc)) {
     (void)h; (void)ta; (void)tb; (void)al; (void)A; (void)lda; (void)B; (void)ldb; (void)be; (void)C; (void)ldc;
-    record_cublas_gemm(m, n, k, 1, 1);
+    void *stream = async_blas_stream(h);
+    if (virtual_gemm(stream, C, m, n, ldc, 0, 1, 1)) return 13;
+    record_cublas_gemm(stream, m, n, k, 1, 1);
     return 0;
 }
 
@@ -2269,7 +2422,11 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatrixLayoutSetAttribute,
     if (layout && buf && attr == 5 && sizeInBytes >= sizeof(int)) { /* CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 5 */
         ((MetaLtLayout *)layout)->batch_count = *(const int *)buf;
     } else if (layout) {
-        ((MetaLtLayout *)layout)->nonstandard = 1;
+        MetaLtLayout *l = layout;
+        l->nonstandard = 1;
+        if (attr == 1 && buf && sizeInBytes == sizeof(int)) memcpy(&l->order, buf, sizeof(int));
+        if (attr == 6 && buf && sizeInBytes == sizeof(int64_t))
+            memcpy(&l->batch_stride, buf, sizeof(int64_t));
     }
     return 0;
 }
@@ -2427,7 +2584,16 @@ METAOPS_LIBRARY(cublasStatus_t, cublasLtMatmul,
         (!algo || lt_read_plan(algo, &plan))) {
         init_gemm_workspace(&g, algo ? &plan : NULL, A, B, C, D, workspace, workspaceSizeInBytes, stream);
     }
-    record_cublas_gemm(m, n, k, batch, dt);
+    if (metaops_tcp_enabled() && ld && D && m > 0 && n > 0) {
+        int64_t rows = ld->order == 1 ? n : m, cols = ld->order == 1 ? m : n;
+        // Packed orders have no ordinary leading dimension. Model the
+        // logical output span instead of skipping the write altogether.
+        int64_t pitch = ld->order > 1 || ld->ld < rows ? rows : ld->ld;
+        int64_t stride = ld->batch_stride;
+        if (batch > 1 && !stride && __builtin_mul_overflow(pitch, cols, &stride)) return 13;
+        if (virtual_gemm(stream, D, rows, cols, pitch, stride, batch, ld->cuda_dtype)) return 13;
+    }
+    record_cublas_gemm(stream, m, n, k, batch, dt);
     return 0;
 }
 
@@ -2909,6 +3075,28 @@ static void record_nccl_op(ncclComm_t comm, size_t count, int dt, int is_allredu
     pthread_mutex_unlock(&g_state_mu);
 }
 
+#include "metaops_async_reduce.h"
+
+static int async_nccl(ncclComm_t comm, void *stream, int kind, const void *src, void *dst,
+                      size_t count, int dtype, int op, int peer) {
+    int rank, n;
+    size_t bytes;
+    if (async_validate(stream, 0) || metaops_info(comm, &rank, &n) || dtype < 0 || dtype > 11 || peer < 0 || peer >= n ||
+        (kind <= RECV && peer == rank) || __builtin_mul_overflow(count, nccl_dtype_bytes(dtype), &bytes) ||
+        bytes > SIZE_MAX / (size_t)n ||
+        (bytes && !src && kind != RECV && (rank == peer || (kind != BROADCAST && kind != SCATTER))) ||
+        (bytes && !dst && kind != SEND && (rank == peer || (kind != GATHER && kind != REDUCE)))) return 4;
+    Request request = {.stream = stream, .kind = kind, .src = src, .dst = dst, .bytes = bytes,
+                       .peer = peer, .dtype = dtype, .reduction = op};
+    int rc = metaops_submit(comm, request, t_nccl_group_depth);
+    if (!rc) {
+        pthread_mutex_lock(&g_state_mu);
+        g_stats.nccl_collectives++;
+        pthread_mutex_unlock(&g_state_mu);
+    }
+    return rc;
+}
+
 METAOPS_LIBRARY(ncclResult_t, ncclGetVersion,
     (int *version), (version)) { record_api_call("ncclGetVersion"); if (version) *version = 22304; return 0; }
 const char *ncclGetErrorString(ncclResult_t r) { return r == 0 ? "ncclSuccess" : "ncclError"; }
@@ -2916,6 +3104,7 @@ const char *ncclGetLastError(ncclComm_t comm) { (void)comm; return ""; }
 METAOPS_LIBRARY(ncclResult_t, ncclGetUniqueId,
     (ncclUniqueId *uniqueId), (uniqueId)) {
     record_api_call("ncclGetUniqueId");
+    if (metaops_tcp_enabled()) return uniqueId ? metaops_uid(uniqueId->internal) : 4;
     ensure_init();
     if (uniqueId) {
         memset(uniqueId, 0, sizeof(*uniqueId));
@@ -2939,6 +3128,11 @@ METAOPS_LIBRARY(ncclResult_t, ncclGetUniqueId,
 METAOPS_LIBRARY(ncclResult_t, ncclCommInitRank,
     (ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank), (comm, nranks, commId, rank)) {
     record_api_call("ncclCommInitRank");
+    if (metaops_tcp_enabled()) {
+        if (!comm) return 4;
+        *comm = metaops_connect(commId.internal, rank, nranks, 0);
+        return *comm ? 0 : 5;
+    }
     ensure_init();
     MetaNcclComm *c = (MetaNcclComm *)calloc(1, sizeof(MetaNcclComm));
     if (c) {
@@ -2969,6 +3163,11 @@ METAOPS_LIBRARY(ncclResult_t, ncclCommInitRankConfig,
 METAOPS_LIBRARY(ncclResult_t, ncclCommInitRankScalable,
     (ncclComm_t *comm, int nranks, int myrank, int nId, ncclUniqueId *commIds, void *cfg), (comm, nranks, myrank, nId, commIds, cfg)) {
     record_api_call("ncclCommInitRankScalable");
+    if (metaops_tcp_enabled()) {
+        if (!comm || !commIds || nId <= 0) return 4;
+        *comm = metaops_connect(commIds, myrank, nranks, nId);
+        return *comm ? 0 : 2;
+    }
     (void)cfg;
     ncclUniqueId id;
     memset(&id, 0, sizeof(id));
@@ -2978,6 +3177,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclCommInitRankScalable,
 METAOPS_LIBRARY(ncclResult_t, ncclCommInitAll,
     (ncclComm_t *comms, int ndev, const int *devlist), (comms, ndev, devlist)) {
     record_api_call("ncclCommInitAll");
+    if (metaops_tcp_enabled()) return 5;
     (void)devlist;
     ncclUniqueId dummy;
     memset(&dummy, 0, sizeof(dummy));
@@ -2989,6 +3189,13 @@ METAOPS_LIBRARY(ncclResult_t, ncclCommInitAll,
 METAOPS_LIBRARY(ncclResult_t, ncclCommSplit,
     (ncclComm_t comm, int color, int key, ncclComm_t *newcomm, void *cfg), (comm, color, key, newcomm, cfg)) {
     record_api_call("ncclCommSplit");
+    if (metaops_tcp_enabled()) {
+        if (!newcomm) return 4;
+        void *child = NULL;
+        int rc = metaops_split(comm, color, key, &child);
+        *newcomm = child;
+        return rc;
+    }
     (void)key; (void)cfg;
     if (color < 0) {
         if (newcomm) *newcomm = NULL;
@@ -3002,14 +3209,27 @@ METAOPS_LIBRARY(ncclResult_t, ncclCommSplit,
     return metaops_impl_ncclCommInitRank(newcomm, comm ? comm->nranks : 1, child_id, comm ? comm->rank : 0);
 }
 METAOPS_LIBRARY(ncclResult_t, ncclCommCount,
-    (const ncclComm_t comm, int *count), (comm, count)) { if (count) *count = comm ? comm->nranks : 1; return 0; }
+    (const ncclComm_t comm, int *count), (comm, count)) {
+    if (metaops_tcp_enabled()) return metaops_info(comm, NULL, count);
+    if (count) *count = comm ? comm->nranks : 1;
+    return 0;
+}
 METAOPS_LIBRARY(ncclResult_t, ncclCommUserRank,
-    (const ncclComm_t comm, int *rank), (comm, rank)) { if (rank) *rank = comm ? comm->rank : 0; return 0; }
+    (const ncclComm_t comm, int *rank), (comm, rank)) {
+    if (metaops_tcp_enabled()) return metaops_info(comm, rank, NULL);
+    if (rank) *rank = comm ? comm->rank : 0;
+    return 0;
+}
 METAOPS_LIBRARY(ncclResult_t, ncclCommGetAsyncError,
-    (ncclComm_t comm, ncclResult_t *err), (comm, err)) { (void)comm; if (err) *err = 0; return 0; }
+    (ncclComm_t comm, ncclResult_t *err), (comm, err)) {
+    if (!err) return metaops_tcp_enabled() ? 4 : 0;
+    *err = metaops_tcp_enabled() ? metaops_async_error(comm) : 0;
+    return 0;
+}
 METAOPS_LIBRARY(ncclResult_t, ncclCommDestroy,
     (ncclComm_t comm), (comm)) {
     record_api_call("ncclCommDestroy");
+    if (metaops_tcp_enabled()) { metaops_close(comm, 0); return 0; }
     if (comm) {
         if (comm->is_tcp) {
             if (comm->tcp_peers) {
@@ -3037,9 +3257,13 @@ METAOPS_LIBRARY(ncclResult_t, ncclCommDestroy,
     return 0;
 }
 METAOPS_LIBRARY(ncclResult_t, ncclCommFinalize,
-    (ncclComm_t comm), (comm)) { record_api_call("ncclCommFinalize"); (void)comm; return 0; }
+    (ncclComm_t comm), (comm)) { record_api_call("ncclCommFinalize");
+    if (metaops_tcp_enabled()) return metaops_info(comm, NULL, NULL);
+    (void)comm; return 0; }
 METAOPS_LIBRARY(ncclResult_t, ncclCommAbort,
-    (ncclComm_t comm), (comm)) { return metaops_impl_ncclCommDestroy(comm); }
+    (ncclComm_t comm), (comm)) {
+    if (metaops_tcp_enabled()) { metaops_close(comm, 1); return 0; }
+    return metaops_impl_ncclCommDestroy(comm); }
 METAOPS_LIBRARY(ncclResult_t, ncclCommRegister,
     (const ncclComm_t comm, void *buff, size_t size, void **handle), (comm, buff, size, handle)) {
     (void)comm; (void)buff; (void)size;
@@ -3058,6 +3282,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclCommWindowDeregister,
     (ncclComm_t comm, void *win), (comm, win)) { (void)comm; (void)win; return 0; }
 METAOPS_LIBRARY(ncclResult_t, ncclCommShrink,
     (ncclComm_t comm, int *excludeRanksList, int excludeRanksCount, ncclComm_t *newcomm, void *cfg, int shrinkFlags), (comm, excludeRanksList, excludeRanksCount, newcomm, cfg, shrinkFlags)) {
+    if (metaops_tcp_enabled()) return 5;
     (void)excludeRanksList; (void)excludeRanksCount; (void)cfg; (void)shrinkFlags;
     return metaops_impl_ncclCommSplit(comm, 0, 0, newcomm, NULL);
 }
@@ -3147,6 +3372,10 @@ METAOPS_LIBRARY(ncclResult_t, ncclGroupStart,
 METAOPS_LIBRARY(ncclResult_t, ncclGroupEnd,
     (void), ()) {
     record_api_call("ncclGroupEnd");
+    if (metaops_tcp_enabled()) {
+        if (!t_nccl_group_depth) return 5;
+        return --t_nccl_group_depth ? 0 : metaops_group_end();
+    }
     if (t_nccl_group_depth > 0) t_nccl_group_depth--;
     if (t_nccl_group_depth == 0 && t_num_pending_recvs > 0) {
         int n = t_num_pending_recvs;
@@ -3163,7 +3392,9 @@ METAOPS_LIBRARY(ncclResult_t, ncclGroupEnd,
     return 0;
 }
 METAOPS_LIBRARY(ncclResult_t, ncclGroupSimulateEnd,
-    (void *simInfo), (simInfo)) { (void)simInfo; return 0; }
+    (void *simInfo), (simInfo)) {
+    if (metaops_tcp_enabled()) { metaops_group_discard(); t_nccl_group_depth = 0; return 0; }
+    (void)simInfo; return 0; }
 METAOPS_LIBRARY(ncclResult_t, ncclMemAlloc,
     (void **ptr, size_t size), (ptr, size)) { return metaops_impl_cudaMalloc(ptr, size); }
 METAOPS_LIBRARY(ncclResult_t, ncclMemFree,
@@ -3172,6 +3403,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclMemFree,
 METAOPS_LIBRARY(ncclResult_t, ncclAllReduce,
     (const void *sendbuff, void *recvbuff, size_t count, int dt, int op, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, op, comm, stream)) {
     record_api_call("ncclAllReduce");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, ALLREDUCE, sendbuff, recvbuff, count, dt, op, 0);
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
     if (comm && comm->is_tcp && comm->nranks > 1) {
@@ -3217,6 +3449,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclAllReduce,
 METAOPS_LIBRARY(ncclResult_t, ncclAllGather,
     (const void *sendbuff, void *recvbuff, size_t sendcount, int dt, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, sendcount, dt, comm, stream)) {
     record_api_call("ncclAllGather");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, ALLGATHER, sendbuff, recvbuff, sendcount, dt, 0, 0);
     (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
     size_t send_bytes = sendcount * nccl_dtype_bytes(dt);
@@ -3265,6 +3498,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclAllGather,
 METAOPS_LIBRARY(ncclResult_t, ncclReduceScatter,
     (const void *sendbuff, void *recvbuff, size_t recvcount, int dt, int op, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, recvcount, dt, op, comm, stream)) {
     record_api_call("ncclReduceScatter");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, REDUCESCATTER, sendbuff, recvbuff, recvcount, dt, op, 0);
     (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
     size_t recv_bytes = recvcount * nccl_dtype_bytes(dt);
@@ -3333,6 +3567,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclReduceScatter,
 METAOPS_LIBRARY(ncclResult_t, ncclBroadcast,
     (const void *sendbuff, void *recvbuff, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, root, comm, stream)) {
     record_api_call("ncclBroadcast");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, BROADCAST, sendbuff, recvbuff, count, dt, 0, root);
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
     if (comm && comm->is_tcp && comm->nranks > 1) {
@@ -3384,6 +3619,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclBcast,
 METAOPS_LIBRARY(ncclResult_t, ncclReduce,
     (const void *sendbuff, void *recvbuff, size_t count, int dt, int op, int root, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, op, root, comm, stream)) {
     record_api_call("ncclReduce");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, REDUCE, sendbuff, recvbuff, count, dt, op, root);
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
     if (comm && comm->is_tcp && comm->nranks > 1) {
@@ -3433,9 +3669,24 @@ METAOPS_LIBRARY(ncclResult_t, ncclReduce,
     record_nccl_op(comm, count, dt, 0);
     return 0;
 }
+METAOPS_LIBRARY(ncclResult_t, ncclScatter,
+    (const void *src, void *dst, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream),
+    (src, dst, count, dt, root, comm, stream)) {
+    if (!metaops_tcp_enabled()) return 5;
+    return async_nccl(comm, stream, SCATTER, src, dst, count, dt, 0, root);
+}
+
+METAOPS_LIBRARY(ncclResult_t, ncclGather,
+    (const void *src, void *dst, size_t count, int dt, int root, ncclComm_t comm, cudaStream_t stream),
+    (src, dst, count, dt, root, comm, stream)) {
+    if (!metaops_tcp_enabled()) return 5;
+    return async_nccl(comm, stream, GATHER, src, dst, count, dt, 0, root);
+}
+
 METAOPS_LIBRARY(ncclResult_t, ncclAlltoAll,
     (const void *sendbuff, void *recvbuff, size_t count, int dt, ncclComm_t comm, cudaStream_t stream), (sendbuff, recvbuff, count, dt, comm, stream)) {
     record_api_call("ncclAlltoAll");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, ALLTOALL, sendbuff, recvbuff, count, dt, 0, 0);
     (void)sendbuff; (void)recvbuff; (void)stream;
     int nr = (comm && comm->nranks > 0) ? comm->nranks : g_num_gpus;
     if (comm && comm->is_tcp && comm->nranks > 1) {
@@ -3449,6 +3700,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclAlltoAll,
 METAOPS_LIBRARY(ncclResult_t, ncclSend,
     (const void *sendbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream), (sendbuff, count, dt, peer, comm, stream)) {
     record_api_call("ncclSend");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, SEND, sendbuff, NULL, count, dt, 0, peer);
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
     if (comm && comm->is_tcp && comm->nranks > 1) {
@@ -3503,6 +3755,7 @@ METAOPS_LIBRARY(ncclResult_t, ncclSend,
 METAOPS_LIBRARY(ncclResult_t, ncclRecv,
     (void *recvbuff, size_t count, int dt, int peer, ncclComm_t comm, cudaStream_t stream), (recvbuff, count, dt, peer, comm, stream)) {
     record_api_call("ncclRecv");
+    if (metaops_tcp_enabled()) return async_nccl(comm, stream, RECV, NULL, recvbuff, count, dt, 0, peer);
     (void)stream;
     size_t bytes = count * nccl_dtype_bytes(dt);
     if (comm && (comm->is_tcp || comm->shm) && comm->nranks > 1) {
@@ -3525,6 +3778,10 @@ METAOPS_LIBRARY(ncclResult_t, ncclRecv,
  * -------------------------------------------------------------------------- */
 
 typedef int cudnnStatus_t;
+typedef struct {
+    int64_t uid;
+    size_t bytes;
+} DnnOutput;
 typedef struct MetaCudnnDesc {
     int desc_type;
     int64_t dims[8];
@@ -3532,9 +3789,107 @@ typedef struct MetaCudnnDesc {
     int64_t workspace_size;
     union ConvState *ws;
     int rejected;
+    int dtype, has_uid, num_strides;
+    int64_t uid, strides[8];
+    DnnOutput *outputs;
+    size_t num_outputs, binding_count[2];
+    void *binding[2];
 } MetaCudnnDesc;
 
 #include "metaops_conv_workspace.h"
+
+// Execution plans outlive graph descriptors. Copy only output UIDs and
+// extents, and resolve addresses from the current variant pack at execute.
+static size_t dnn_tensor_span(const MetaCudnnDesc *d) {
+    if (!d->num_dims || !d->has_uid) return 0;
+    size_t width;
+    switch (d->dtype) {
+        case 0: case 4: width = 4; break;
+        case 1: case 10: width = 8; break;
+        case 2: case 9: width = 2; break;
+        case 3: case 6: case 11: case 12: case 13: width = 1; break;
+        default: return 0;
+    }
+    size_t span = width;
+    for (int i = d->num_dims - 1; i >= 0; i--) {
+        if (d->dims[i] < 1) return 0;
+        size_t stride = span;
+        if (d->num_strides) {
+            if (d->num_strides != d->num_dims || d->strides[i] < 0 ||
+                __builtin_mul_overflow(width, d->strides[i], &stride)) return 0;
+        }
+        size_t extra;
+        if (__builtin_mul_overflow(stride, d->dims[i] - 1, &extra) ||
+            __builtin_add_overflow(span, extra, &span)) return 0;
+    }
+    return span;
+}
+static int dnn_outputs(MetaCudnnDesc *d, const DnnOutput *outputs, size_t n) {
+    if (!n) return 0;
+    if (n > SIZE_MAX / sizeof(*outputs) - d->num_outputs) return 1;
+    DnnOutput *p = reallocarray(d->outputs, d->num_outputs + n, sizeof(*p));
+    if (!p) return 1;
+    d->outputs = p;
+    memcpy(p + d->num_outputs, outputs, n * sizeof(*p));
+    d->num_outputs += n;
+    return 0;
+}
+static int dnn_async_attribute(MetaCudnnDesc *d, int id, int type, int64_t n, const void *src) {
+    if (d->desc_type == WS_TENSOR) {
+        if (id == 901 && type == WS_DTYPE && n == 1) memcpy(&d->dtype, src, sizeof(int));
+        if (id == 906 && type == WS_I64 && n == 1) {
+            memcpy(&d->uid, src, sizeof(d->uid));
+            d->has_uid = 1;
+        }
+        if (id == 903 && type == WS_I64 && n <= 8) {
+            memcpy(d->strides, src, n * sizeof(int64_t));
+            d->num_strides = n;
+        }
+    }
+    if (d->desc_type == WS_PACK &&
+        ((id == 1000 && type == WS_I64) || (id == 1001 && type == WS_PTR))) {
+        int slot = id - 1000;
+        void *p = reallocarray(d->binding[slot], n, sizeof(uint64_t));
+        if (!p) return 1;
+        d->binding[slot] = memcpy(p, src, n * sizeof(uint64_t));
+        d->binding_count[slot] = n;
+    }
+    if (type != WS_DESC) return 0;
+    const MetaCudnnDesc *const *children = src;
+    switch (id) {
+    case 201: case 300: case 401: case 801: case 1300: // graph -> plan
+        d->num_outputs = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const MetaCudnnDesc *c = children[i];
+            if (c && c != d && dnn_outputs(d, c->outputs, c->num_outputs)) return 1;
+        }
+        break;
+    case 705: case 710: case 715: // convolution
+    case 753: case 756: case 1522: case 1611: // pointwise, matmul, reduction
+    case 2013: case 2109: // normalization
+    case 2803: case 2804: case 2859: case 2860: case 2861: // attention
+        for (int64_t i = 0; i < n; ++i) {
+            const MetaCudnnDesc *t = children[i];
+            if (!t || t->desc_type != WS_TENSOR) continue;
+            DnnOutput output = {t->uid, dnn_tensor_span(t)};
+            if (output.bytes && dnn_outputs(d, &output, 1)) return 1;
+        }
+        break;
+    }
+    return 0;
+}
+static int virtual_dnn(void *stream, const MetaCudnnDesc *plan, const MetaCudnnDesc *pack) {
+    if (plan && pack && pack->binding_count[0] == pack->binding_count[1]) {
+        const int64_t *ids = pack->binding[0];
+        void *const *ptrs = pack->binding[1];
+        for (size_t i = 0; i < plan->num_outputs; i++)
+            for (size_t j = 0; j < pack->binding_count[0]; j++)
+                if (ids[j] == plan->outputs[i].uid && ptrs[j] &&
+                    metaops_dev_range_classify(ptrs[j], plan->outputs[i].bytes) &&
+                    metaops_range(stream, ptrs[j], NULL, plan->outputs[i].bytes, -1)) return 1;
+    }
+    return metaops_cuda_compute(stream, 25.0);
+}
 
 static int64_t estimate_sdpa_bwd_workspace(const MetaCudnnDesc *q) {
     if (!q || q->num_dims < 4) return 256;
@@ -3598,7 +3953,13 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendCreateDescriptor,
 METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendDestroyDescriptor,
     (void *desc), (desc)) {
     record_api_call("cudnnBackendDestroyDescriptor");
-    if (desc) free(((MetaCudnnDesc *)desc)->ws);
+    if (desc) {
+        MetaCudnnDesc *d = desc;
+        free(d->ws);
+        free(d->outputs);
+        free(d->binding[0]);
+        free(d->binding[1]);
+    }
     free(desc);
     return 0;
 }
@@ -3609,6 +3970,8 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendSetAttribute,
         !conv_attribute(d, attrName, attrType, elemCount, arrayOfElements))
         d->rejected = 1;
     if (!d || !arrayOfElements || elemCount <= 0) return 0;
+    if (metaops_tcp_enabled() && dnn_async_attribute(d, attrName, attrType, elemCount, arrayOfElements))
+        return 2;
     if (attrName == 902 && attrType == 3 && elemCount <= 8) {
         /* CUDNN_ATTR_TENSOR_DIMENSIONS = 902 */
         d->num_dims = (int)elemCount;
@@ -3683,6 +4046,10 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendGetAttribute,
             if (arr[0] && d) {
                 MetaCudnnDesc *result = arr[0];
                 result->workspace_size = d->workspace_size;
+                if (metaops_tcp_enabled() && result != d) {
+                    result->num_outputs = 0;
+                    if (dnn_outputs(result, d->outputs, d->num_outputs)) return 2;
+                }
                 if (attrName == 202)
                     conv_heuristic_result(result, d);
             }
@@ -3719,6 +4086,8 @@ METAOPS_LIBRARY(cudnnStatus_t, cudnnBackendExecute,
     record_api_call("cudnnBackendExecute");
     init_conv_workspace(handle, executionPlan, variantPack);
     record_kernel_launch(25.0);
+    if (metaops_tcp_enabled() &&
+        virtual_dnn(handle ? ((ConvHandle *)handle)->stream : NULL, executionPlan, variantPack)) return 2;
     return 0;
 }
 
