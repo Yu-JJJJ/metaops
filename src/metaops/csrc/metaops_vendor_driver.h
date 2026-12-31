@@ -3,12 +3,17 @@ static __thread unsigned vendor_ctx_depth;
 
 /* Additional driver entry points required by vendor host planning.
  * Exporting an unsupported symbol never makes its invocation succeed. */
+static int vendor_current_context_valid(void) {
+    ensure_init();
+    return !t_context_detached && t_current_device >= 0 && t_current_device < g_num_gpus;
+}
 METAOPS_API(CUresult, cuCtxGetLimit, 1, (size_t *value, int limit), (value, limit)) {
     if (!value)
         return 1;
+    if (!vendor_current_context_valid())
+        return 201; /* CUDA_ERROR_INVALID_CONTEXT */
     switch (limit) {
     case 1: /* CU_LIMIT_PRINTF_FIFO_SIZE */
-        ensure_init();
         if (!g_printf_fifo_limit)
             return 2;
         pthread_mutex_lock(&g_state_mu);
@@ -37,7 +42,8 @@ METAOPS_API(CUresult, cuCtxSetLimit, 1,
         return 801; /* CUDA_ERROR_NOT_SUPPORTED */
     if (!value)
         return 1;
-    ensure_init();
+    if (!vendor_current_context_valid())
+        return 201; /* CUDA_ERROR_INVALID_CONTEXT */
     if (!g_printf_fifo_limit)
         return 2;
     pthread_mutex_lock(&g_state_mu);

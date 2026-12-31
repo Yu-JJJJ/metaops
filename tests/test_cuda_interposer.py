@@ -130,6 +130,13 @@ def test_cuda_ctx_printf_fifo_limit_is_device_local(
     assert lib.cuCtxGetLimit(ctypes.byref(value), printf_fifo_limit) == 0
     assert value.value == 2 << 20
 
+    assert lib.cuCtxSetCurrent(None) == 0
+    assert lib.cuCtxGetLimit(ctypes.byref(value), printf_fifo_limit) == 201
+    assert lib.cuCtxSetLimit(printf_fifo_limit, ctypes.c_size_t(5 << 20)) == 201
+    assert lib.cudaSetDevice(0) == 0
+    assert lib.cuCtxGetLimit(ctypes.byref(value), printf_fifo_limit) == 0
+    assert value.value == 2 << 20
+
     assert lib.cuCtxGetLimit(ctypes.byref(value), 5) == 0
     assert value.value == 32
     optin_smem = ctypes.c_int()

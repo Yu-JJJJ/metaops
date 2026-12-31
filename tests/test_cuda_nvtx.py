@@ -33,7 +33,7 @@ def test_public_entry_inventory():
     entries = entry_names(source)
     entries |= entry_names((ROOT / "src/metaops/csrc/metaops_vendor_driver.h").read_text())
     assert len({n for n in entries if n.startswith("cuda")}) == 83
-    assert len({n for n in entries if not n.startswith("cuda")}) == 117
+    assert len({n for n in entries if not n.startswith("cuda")}) == 120
 
 
 def test_capture_off_preserves_errno(tmp_path):
